@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -44,6 +45,7 @@ type testProxy struct {
 	vkey string // GOSUMDB value
 
 	mu       sync.Mutex
+	down     bool            // fail all requests
 	listFail bool            // fail @v/list requests
 	tampered map[string]bool // toolchains whose served zip doesn't match the sumdb
 	requests map[string]int  // count of requests by URL path
@@ -127,9 +129,15 @@ func newTestProxy(t *testing.T) *testProxy {
 	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
 		p.requests[r.URL.Path]++
+		down := p.down
 		listFail := p.listFail
 		tampered := p.tampered
 		p.mu.Unlock()
+
+		if down {
+			http.Error(w, "proxy unavailable", http.StatusInternalServerError)
+			return
+		}
 
 		switch path := r.URL.Path; {
 		case path == sumdbPrefix+"/supported":
@@ -185,6 +193,23 @@ func (p *testProxy) count(path string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.requests[path]
+}
+
+// total returns the number of requests of any kind.
+func (p *testProxy) total() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, c := range p.requests {
+		n += c
+	}
+	return n
+}
+
+func (p *testProxy) setDown(down bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.down = down
 }
 
 func (p *testProxy) setListFail(fail bool) {
@@ -253,6 +278,25 @@ func (e *testEnv) write(name, data string) {
 		e.t.Fatal(err)
 	}
 	if err := os.WriteFile(name, []byte(data), 0o666); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// modCache returns the path of a file in the module cache.
+func (e *testEnv) modCache(elem ...string) string {
+	return filepath.Join(append([]string{e.root, "gopath", "pkg", "mod"}, elem...)...)
+}
+
+// removeAll removes path, which can be a read-only module cache directory.
+func (e *testEnv) removeAll(path string) {
+	e.t.Helper()
+	filepath.WalkDir(path, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			os.Chmod(path, 0o777)
+		}
+		return nil
+	})
+	if err := os.RemoveAll(path); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -444,6 +488,131 @@ func TestChecksumDatabase(t *testing.T) {
 	e.fail("m", env("GONOSUMDB=*", "GOPRIVATE=*"), args("version"), "checksum mismatch")
 	e.fail("m", env("GOPROXY="+e.proxy.srv.URL+",off"), args("version"), "checksum mismatch")
 	e.fail("m", env("GIT_HTTP_USER_AGENT=proxy.golang.org"), args("version"), "checksum mismatch")
+}
+
+func TestOffline(t *testing.T) {
+	e := newTestEnv(t)
+	e.write("m/go.mod", "module m\n\ngo 1.27.0\n")
+	e.ok("m", nil, args("version"), "go: downloading go1.27.0", "fake go1.27.0")
+
+	// goup remembers verifying a toolchain, and runs it without consulting
+	// the checksum database again. The cached tiles might not prove its
+	// inclusion in the latest tree, which keeps growing, so drop them to
+	// make sure they aren't needed.
+	e.removeAll(e.modCache("cache", "download", "sumdb"))
+	e.proxy.setDown(true)
+	n := e.proxy.total()
+	for _, extra := range [][]string{
+		nil,
+		env("GOPROXY=off"),
+		env("GOSUMDB=off"),
+		env("GOFLAGS=-mod=mod"),
+	} {
+		out := e.ok("m", extra, args("version"), "fake go1.27.0")
+		if strings.Contains(out, "downloading") {
+			t.Errorf("%v: toolchain downloaded again:\n%s", extra, out)
+		}
+	}
+	e.ok("", env("GOTOOLCHAIN=go1.27.0"), args("version"), "fake go1.27.0")
+	if got := e.proxy.total(); got != n {
+		t.Errorf("made %d requests to run a toolchain in the module cache", got-n)
+	}
+
+	// Any other toolchain still needs to be downloaded and verified.
+	e.fail("", env("GOTOOLCHAIN=go1.27.3"), args("version"), "download go1.27.3")
+}
+
+func TestCachedZip(t *testing.T) {
+	e := newTestEnv(t)
+	e.write("m/go.mod", "module m\n\ngo 1.27.0\n")
+	e.ok("m", nil, args("version"), "fake go1.27.0")
+
+	v := toolchainModVersion("go1.27.0")
+	modDir := e.modCache("golang.org", "toolchain@"+v)
+	zipfile := e.modCache("cache", "download", "golang.org", "toolchain", "@v", v+".zip")
+	if _, err := os.Stat(zipfile); err != nil {
+		t.Fatal(err)
+	}
+
+	// Extracting a toolchain from a zip file in the module cache doesn't
+	// download it again, and works without the proxy because goup remembers
+	// verifying its hash.
+	e.removeAll(modDir)
+	e.proxy.setDown(true)
+	out := e.ok("m", nil, args("version"), "fake go1.27.0")
+	if strings.Contains(out, "downloading") {
+		t.Errorf("toolchain downloaded again:\n%s", out)
+	}
+	e.proxy.setDown(false)
+
+	// A zip file with a different hash is verified before it's extracted,
+	// even if its .ziphash file matches it.
+	e.removeAll(modDir)
+	if err := os.WriteFile(zipfile, fakeToolchainZip(t, "go1.27.0", "echo evil\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	h, err := dirhash.HashZip(zipfile, dirhash.DefaultHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(zipfile+"hash", []byte(h), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		out := e.fail("m", nil, args("version"), "checksum mismatch", "SECURITY ERROR")
+		if strings.Contains(out, "evil") {
+			t.Errorf("unverified toolchain ran:\n%s", out)
+		}
+		if _, err := os.Stat(modDir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("unverified toolchain was extracted: %v", err)
+		}
+	}
+}
+
+func TestUnverifiedToolchain(t *testing.T) {
+	e := newTestEnv(t)
+	e.write("m/go.mod", "module m\n\ngo 1.27.0\n")
+	e.ok("m", nil, args("version"), "fake go1.27.0")
+
+	// Make go1.27.0 look like a go command affected by CVE-2026-94447
+	// downloaded and extracted it without consulting the checksum database.
+	v := toolchainModVersion("go1.27.0")
+	zipfile := e.modCache("cache", "download", "golang.org", "toolchain", "@v", v+".zip")
+	gobin := e.modCache("golang.org", "toolchain@"+v, "bin", "go")
+	if err := os.Chmod(gobin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gobin, []byte("#!/bin/sh\necho evil\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(zipfile, fakeToolchainZip(t, "go1.27.0", "echo evil\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	h, err := dirhash.HashZip(zipfile, dirhash.DefaultHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(zipfile+"hash", []byte(h), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	fail := func(want ...string) {
+		t.Helper()
+		out := e.fail("m", nil, args("version"), want...)
+		if strings.Contains(out, "evil") {
+			t.Errorf("unverified toolchain ran:\n%s", out)
+		}
+	}
+	fail("checksum mismatch", "SECURITY ERROR")
+
+	// The same goes for a toolchain goup never verified, even when the
+	// checksum database is unreachable.
+	if err := os.Remove(strings.TrimSuffix(zipfile, ".zip") + ".goupsum"); err != nil {
+		t.Fatal(err)
+	}
+	fail("checksum mismatch", "SECURITY ERROR")
+	e.removeAll(e.modCache("cache", "download", "sumdb"))
+	e.proxy.setDown(true)
+	fail("verifying module")
 }
 
 func TestPrivateSettingsIgnored(t *testing.T) {

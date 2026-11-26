@@ -964,6 +964,10 @@ func checkSumDB(mod module.Version, h string) error {
 		modWithoutSuffix.Version = before
 	}
 
+	if sumDBVerified(mod, h) {
+		return nil
+	}
+
 	db, lines, err := lookupSumDB(mod)
 	if err != nil {
 		return module.VersionError(modWithoutSuffix, fmt.Errorf("verifying %s: %v", noun, err))
@@ -973,6 +977,7 @@ func checkSumDB(mod module.Version, h string) error {
 	prefix := mod.Path + " " + mod.Version + " h1:"
 	for _, line := range lines {
 		if line == have {
+			recordSumDBVerified(mod, h)
 			return nil
 		}
 		if strings.HasPrefix(line, prefix) {
@@ -980,6 +985,36 @@ func checkSumDB(mod module.Version, h string) error {
 		}
 	}
 	return module.VersionError(modWithoutSuffix, fmt.Errorf("verifying %s: checksum missing from sumdb response"+sumdbAbsent, noun))
+}
+
+// sumDBVerified reports whether goup already found the (mod, h) pair in the
+// checksum database, which lets a verified toolchain run offline.
+//
+// We can't just assume a toolchain in the module cache is verified because Go
+// releases before 1.26.9 and 1.27.2 share the cache, and extract a toolchain
+// listed in go.sum without consulting the checksum database (CVE-2026-94447).
+func sumDBVerified(mod module.Version, h string) bool {
+	file, want, err := sumDBVerifiedFile(mod, h)
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile(file)
+	return err == nil && string(data) == want
+}
+
+// recordSumDBVerified records, best effort, that checkSumDB found the (mod, h)
+// pair in the checksum database.
+func recordSumDBVerified(mod module.Version, h string) {
+	file, data, err := sumDBVerifiedFile(mod, h)
+	if err != nil {
+		return
+	}
+	writeDiskCache(context.Background(), file, []byte(data))
+}
+
+func sumDBVerifiedFile(mod module.Version, h string) (file, data string, err error) {
+	file, err = CachePath(context.Background(), mod, "goupsum")
+	return file, mod.Path + " " + mod.Version + " " + h + "\n", err
 }
 
 // Sum returns the checksum for the downloaded copy of the given module,

@@ -49,7 +49,8 @@ A minimum toolchain can be set with `GOTOOLCHAIN`, for example with
 while `GOTOOLCHAIN=go1.27.3` runs exactly that toolchain.
 
 Toolchains are downloaded into the module cache, and are always verified against
-the checksum database.
+the checksum database. A toolchain that goup already verified runs without
+network access.
 
 Outside a module, if `GOTOOLCHAIN` doesn't indicate a version, goup runs the
 latest patch release of the previous major release.
