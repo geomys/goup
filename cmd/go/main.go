@@ -13,16 +13,19 @@ import (
 
 	"geomys.org/goup/internal/go/base"
 	"geomys.org/goup/internal/go/envcmd"
+	"geomys.org/goup/internal/go/gover"
+	"geomys.org/goup/internal/go/modload"
 	"geomys.org/goup/internal/go/toolchain"
 )
 
 func main() {
 	log.SetFlags(0)
 	handleChdirFlag()
-	if envcmd.RunGOTOOLCHAIN(os.Args[1:]) {
+	if envcmd.RunToolchainEnv(os.Args[1:]) {
 		base.Exit()
 	}
 	toolchain.Select()
-	// Select returns only if GOTOOLCHAIN is empty, which go.env prevents.
-	base.Fatalf("go: no toolchain selected")
+	// Select only returns when the local toolchain should handle the command.
+	// Unlike upstream cmd/go, goup has no built-in toolchain, so exec it now.
+	toolchain.Exec(modload.NewLoader(), gover.LocalToolchain())
 }

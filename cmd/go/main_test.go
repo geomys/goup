@@ -19,8 +19,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
+	"geomys.org/goup/internal/go/gover"
 	"golang.org/x/mod/sumdb"
 	"golang.org/x/mod/sumdb/dirhash"
 	"golang.org/x/mod/sumdb/note"
@@ -28,14 +28,20 @@ import (
 
 func TestMain(m *testing.M) {
 	if os.Getenv("GOUP_TEST_MAIN") == "1" {
+		if v := os.Getenv("GOUP_TEST_FLOOR"); v != "" {
+			gover.DefaultFloor = v
+		}
 		main()
 		panic("unreachable")
 	}
 	os.Exit(m.Run())
 }
 
+// testFloor overrides gover.DefaultFloor in tests, sitting in the middle of
+// testToolchains so tests can exercise both older and newer versions.
+const testFloor = "go1.26.10"
+
 // testToolchains are the fake toolchains served by the test proxy.
-// The latest release is go1.27.3, so the default toolchain is go1.26.10.
 var testToolchains = []string{"go1.16", "go1.21.0", "go1.26.9", "go1.26.10", "go1.27.0", "go1.27.3"}
 
 // testProxy is a module proxy serving fake golang.org/toolchain modules for
@@ -46,7 +52,6 @@ type testProxy struct {
 
 	mu       sync.Mutex
 	down     bool            // fail all requests
-	listFail bool            // fail @v/list requests
 	tampered map[string]bool // toolchains whose served zip doesn't match the sumdb
 	requests map[string]int  // count of requests by URL path
 }
@@ -130,7 +135,6 @@ func newTestProxy(t *testing.T) *testProxy {
 		p.mu.Lock()
 		p.requests[r.URL.Path]++
 		down := p.down
-		listFail := p.listFail
 		tampered := p.tampered
 		p.mu.Unlock()
 
@@ -145,10 +149,6 @@ func newTestProxy(t *testing.T) *testProxy {
 		case strings.HasPrefix(path, sumdbPrefix+"/"):
 			http.StripPrefix(sumdbPrefix, db).ServeHTTP(w, r)
 		case path == modPrefix+"list":
-			if listFail {
-				http.Error(w, "list unavailable", http.StatusInternalServerError)
-				return
-			}
 			for _, tv := range testToolchains {
 				fmt.Fprintln(w, toolchainModVersion(tv))
 			}
@@ -212,12 +212,6 @@ func (p *testProxy) setDown(down bool) {
 	p.down = down
 }
 
-func (p *testProxy) setListFail(fail bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.listFail = fail
-}
-
 func (p *testProxy) tamper(tv string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -260,6 +254,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	e.env = []string{
 		"GOUP_TEST_MAIN=1",
+		"GOUP_TEST_FLOOR=" + testFloor,
 		"HOME=" + filepath.Join(root, "home"),
 		"PATH=" + filepath.Join(root, "bin"),
 		"GOPATH=" + filepath.Join(root, "gopath"),
@@ -363,11 +358,11 @@ func env(kv ...string) []string { return kv }
 
 func TestGoLine(t *testing.T) {
 	e := newTestEnv(t)
-	e.write("m/go.mod", "module m\n\ngo 1.21\n")
+	e.write("m/go.mod", "module m\n\ngo 1.27\n")
 	out := e.ok("m", nil, args("version -x"),
-		"go: downloading go1.21.0 ("+runtime.GOOS+"/"+runtime.GOARCH+")",
-		"fake go1.21.0 args=[version -x] target=[go1.21.0]")
-	modDir := filepath.Join(e.root, "gopath", "pkg", "mod", "golang.org", "toolchain@"+toolchainModVersion("go1.21.0"))
+		"go: downloading go1.27.0 ("+runtime.GOOS+"/"+runtime.GOARCH+")",
+		"fake go1.27.0 args=[version -x] target=[go1.27.0]")
+	modDir := filepath.Join(e.root, "gopath", "pkg", "mod", "golang.org", "toolchain@"+toolchainModVersion("go1.27.0"))
 	if !strings.Contains(out, "goroot=["+modDir+"]") {
 		t.Errorf("GOROOT is not the module cache directory %s:\n%s", modDir, out)
 	}
@@ -376,11 +371,11 @@ func TestGoLine(t *testing.T) {
 	}
 
 	// The second run uses the module cache.
-	zip := "/golang.org/toolchain/@v/" + toolchainModVersion("go1.21.0") + ".zip"
+	zip := "/golang.org/toolchain/@v/" + toolchainModVersion("go1.27.0") + ".zip"
 	if n := e.proxy.count(zip); n != 1 {
 		t.Errorf("zip downloaded %d times, want 1", n)
 	}
-	out = e.ok("m", nil, args("version"), "fake go1.21.0")
+	out = e.ok("m", nil, args("version"), "fake go1.27.0")
 	if strings.Contains(out, "downloading") {
 		t.Errorf("toolchain downloaded again:\n%s", out)
 	}
@@ -389,18 +384,30 @@ func TestGoLine(t *testing.T) {
 	}
 }
 
+func TestGoWork(t *testing.T) {
+	e := newTestEnv(t)
+	e.write("w/go.work", "go 1.27.3\n\nuse ./m\n")
+	e.write("w/m/go.mod", "module m\n\ngo 1.27.0\n")
+	e.ok("w/m", nil, args("list"), "fake go1.27.3")
+	e.ok("w/m", env("GOWORK=off"), args("list"), "fake go1.27.0")
+}
+
+func TestChdir(t *testing.T) {
+	e := newTestEnv(t)
+	e.write("a/go.mod", "module a\n\ngo 1.27.3\n")
+	e.write("b/go.mod", "module b\n\ngo 1.27.0\n")
+	e.ok("a", nil, args("-C ../b version"), "fake go1.27.0 args=[version]", "pwd=["+filepath.Join(e.root, "work", "b")+"]")
+	e.ok("a", nil, args("build -C ../b ./..."), "fake go1.27.0 args=[build ./...]")
+	e.ok("a", nil, args("mod tidy -C ../b"), "fake go1.27.0 args=[mod tidy]")
+	e.ok("a", nil, args("mod -C ../b tidy"), "fake go1.27.0 args=[mod tidy]")
+	// -C after a non-flag argument belongs to the selected toolchain.
+	e.ok("a", nil, args("run main.go -C ../b"), "fake go1.27.3 args=[run main.go -C ../b]")
+}
+
 func TestToolchainLine(t *testing.T) {
 	e := newTestEnv(t)
 	e.write("m/go.mod", "module m\n\ngo 1.21\n\ntoolchain go1.27.3\n")
 	e.ok("m", nil, args("build ./..."), "fake go1.27.3 args=[build ./...]")
-}
-
-func TestGoWork(t *testing.T) {
-	e := newTestEnv(t)
-	e.write("w/go.work", "go 1.26.9\n\nuse ./m\n")
-	e.write("w/m/go.mod", "module m\n\ngo 1.21\n")
-	e.ok("w/m", nil, args("list"), "fake go1.26.9")
-	e.ok("w/m", env("GOWORK=off"), args("list"), "fake go1.21.0")
 }
 
 func TestGOTOOLCHAINVersion(t *testing.T) {
@@ -431,36 +438,6 @@ func TestPathMode(t *testing.T) {
 	}
 }
 
-func TestPathModeNotExecutable(t *testing.T) {
-	e := newTestEnv(t)
-	e.pathToolchain("go1.27.3")
-	// Symlinks have permission bits of their own, which don't matter.
-	bin := filepath.Join(e.root, "bin")
-	if err := os.Symlink(filepath.Join(e.root, "missing"), filepath.Join(bin, "go1.26.10")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(e.root, "go1.26.9"), []byte("#!/bin/sh\n"), 0o666); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(e.root, "go1.26.9"), filepath.Join(bin, "go1.26.9")); err != nil {
-		t.Fatal(err)
-	}
-	e.ok("", env("GOTOOLCHAIN=path", "GODEBUG=toolchaintrace=1"), args("version"),
-		"go: default toolchain set to go1.27.3 from the toolchains in PATH", "path go1.27.3")
-}
-
-func TestChdir(t *testing.T) {
-	e := newTestEnv(t)
-	e.write("a/go.mod", "module a\n\ngo 1.26.9\n")
-	e.write("b/go.mod", "module b\n\ngo 1.27.0\n")
-	e.ok("a", nil, args("-C ../b version"), "fake go1.27.0 args=[version]", "pwd=["+filepath.Join(e.root, "work", "b")+"]")
-	e.ok("a", nil, args("build -C ../b ./..."), "fake go1.27.0 args=[build ./...]")
-	e.ok("a", nil, args("mod tidy -C ../b"), "fake go1.27.0 args=[mod tidy]")
-	e.ok("a", nil, args("mod -C ../b tidy"), "fake go1.27.0 args=[mod tidy]")
-	// -C after a non-flag argument belongs to the selected toolchain.
-	e.ok("a", nil, args("run main.go -C ../b"), "fake go1.26.9 args=[run main.go -C ../b]")
-}
-
 func TestToolchainTrace(t *testing.T) {
 	e := newTestEnv(t)
 	e.write("m/go.mod", "module m\n\ngo 1.21\n\ntoolchain go1.27.3\n")
@@ -475,7 +452,7 @@ func TestSwitchLoop(t *testing.T) {
 	e.write("m/go.mod", "module m\n\ngo 1.21\n")
 	e.fail("m", env("GOTOOLCHAIN_INTERNAL_SWITCH_COUNT=100"), args("version"), "too many toolchain switches")
 	e.fail("m", env("GOTOOLCHAIN_INTERNAL_SWITCH_VERSION=go1.21.0"), args("version"),
-		"goup invoked to provide toolchain go1.21.0")
+		"toolchain "+testFloor+" invoked to provide go1.21.0")
 }
 
 func TestChecksumDatabase(t *testing.T) {
@@ -621,94 +598,113 @@ func TestPrivateSettingsIgnored(t *testing.T) {
 	e.ok("m", env("GOPRIVATE=*", "GONOPROXY=*", "GONOSUMDB=*", "GOINSECURE=*"), args("version"), "fake go1.27.0")
 }
 
-func TestOldGoLine(t *testing.T) {
+func TestFloor(t *testing.T) {
 	e := newTestEnv(t)
-	e.write("m/go.mod", "module m\n\ngo 1.16\n")
-	e.fail("m", nil, args("version"), "go.mod selects go1.16, which predates toolchain switching")
-	e.fail("m", env("GOTOOLCHAIN=path"), args("version"), "go.mod selects go1.16, which predates toolchain switching")
-	// When GOTOOLCHAIN names a version, upstream selection applies.
-	e.ok("m", env("GOTOOLCHAIN=go1.15+auto"), args("version"), "fake go1.16")
-	e.ok("m", env("GOTOOLCHAIN=go1.27.3+auto"), args("version"), "fake go1.27.3")
+	e.write("none/go.mod", "module m\n")
+	e.write("ancient/go.mod", "module m\n\ngo 1.16\n")
+	e.write("old/go.mod", "module m\n\ngo 1.21\n")
+	e.write("patch/go.mod", "module m\n\ngo 1.21\n\ntoolchain go1.26.9\n")
+	e.write("work/go.work", "go 1.26.9\n")
+	e.write("default/go.mod", "module m\n\ngo 1.21\n\ntoolchain default\n")
+	e.write("new/go.mod", "module m\n\ngo 1.27.0\n")
+
+	// Outside a module, or when go.mod/go.work doesn't require anything newer
+	// than the floor, the floor runs with GOTOOLCHAIN_INTERNAL_SWITCH_VERSION
+	// unset.
+	for _, dir := range []string{"", "none", "ancient", "old", "patch", "work", "default"} {
+		for _, extra := range [][]string{nil, env("GOTOOLCHAIN=auto"), env("GOTOOLCHAIN=local"), env("GOTOOLCHAIN=local+auto")} {
+			e.ok(dir, extra, args("version"), "fake go1.26.10 args=[version] target=[]")
+		}
+	}
+
+	// Modules requiring a newer Go version upgrade unless GOTOOLCHAIN=local.
+	e.ok("new", nil, args("version"), "fake go1.27.0")
+	e.ok("new", env("GOTOOLCHAIN=local"), args("version"), "fake go1.26.10")
+
+	// Older toolchains only run when GOTOOLCHAIN explicitly selects them or
+	// lowers the minimum.
+	e.ok("", env("GOTOOLCHAIN=go1.26.9"), args("version"), "fake go1.26.9")
+	e.ok("ancient", env("GOTOOLCHAIN=go1.15+auto"), args("version"), "fake go1.16")
+	e.ok("old", env("GOTOOLCHAIN=go1.26.9+auto"), args("version"), "fake go1.26.9")
+
+	// Selecting the floor never queries the proxy's version list.
+	if n := e.proxy.count("/golang.org/toolchain/@v/list"); n != 0 {
+		t.Errorf("version list fetched %d times, want 0", n)
+	}
 }
 
-func TestDefaultToolchain(t *testing.T) {
+func TestGOUPTOOLCHAIN(t *testing.T) {
 	e := newTestEnv(t)
-	list := "/golang.org/toolchain/@v/list"
-	cache := filepath.Join(e.root, "gopath", "pkg", "mod", "cache", "goup", "default-toolchain")
+	goenv := filepath.Join(e.root, "goenv")
+	e.write("old/go.mod", "module m\n\ngo 1.21\n")
+	e.write("new/go.mod", "module m\n\ngo 1.27.3\n")
+	e.ok("", nil, args("env GOUPTOOLCHAIN"), testFloor+"\n")
 
-	// With no go.mod, the latest patch of the previous release runs.
-	e.ok("", env("GODEBUG=toolchaintrace=1"), args("version"),
-		"go: default toolchain set to go1.26.10 from the list of releases", "fake go1.26.10")
-	if n := e.proxy.count(list); n != 1 {
-		t.Errorf("version list fetched %d times, want 1", n)
+	// GOUPTOOLCHAIN overrides DefaultFloor via go env -w or the environment.
+	e.ok("", nil, args("env -w GOUPTOOLCHAIN=go1.27.0"))
+	if data, _ := os.ReadFile(goenv); string(data) != "GOUPTOOLCHAIN=go1.27.0\n" {
+		t.Errorf("go env file: %q", data)
 	}
-	data, err := os.ReadFile(cache)
-	if err != nil || !strings.HasPrefix(string(data), "go1.26.10 ") {
-		t.Fatalf("cache: %q, %v", data, err)
+	e.ok("", nil, args("env GOUPTOOLCHAIN"), "go1.27.0\n")
+	for _, dir := range []string{"", "old"} {
+		e.ok(dir, nil, args("version"), "fake go1.27.0")
+		e.ok(dir, env("GOTOOLCHAIN=local"), args("version"), "fake go1.27.0")
+		e.ok(dir, env("GOTOOLCHAIN=path"), args("version"), "fake go1.27.0")
+	}
+	e.ok("new", nil, args("version"), "fake go1.27.3")
+	e.ok("", env("GOTOOLCHAIN=go1.21.0"), args("version"), "fake go1.21.0")
+	e.ok("", env("GOUPTOOLCHAIN=go1.27.3"), args("version"), "fake go1.27.3")
+
+	// GOUPTOOLCHAIN can also lower the floor below DefaultFloor.
+	e.ok("", env("GOUPTOOLCHAIN=go1.21.0"), args("env GOUPTOOLCHAIN"), "go1.21.0\n")
+	for _, dir := range []string{"", "old"} {
+		e.ok(dir, env("GOUPTOOLCHAIN=go1.21.0"), args("version"), "fake go1.21.0")
 	}
 
-	// A go.mod without a go line doesn't select a toolchain either.
-	e.write("m/go.mod", "module m\n")
-	e.ok("m", nil, args("version"), "fake go1.26.10")
-
-	// The choice is reused for a day.
-	e.proxy.setListFail(true)
-	e.ok("", env("GODEBUG=toolchaintrace=1"), args("version"), "go: default toolchain set to go1.26.10 (chosen ", "fake go1.26.10")
-	if n := e.proxy.count(list); n != 1 {
-		t.Errorf("version list fetched %d times, want 1", n)
-	}
-
-	// An expired choice is refreshed.
-	e.proxy.setListFail(false)
-	old := "go1.26.9 " + time.Now().Add(-25*time.Hour).UTC().Format(time.RFC3339) + "\n"
-	if err := os.WriteFile(cache, []byte(old), 0o666); err != nil {
-		t.Fatal(err)
+	// Invalid values are rejected, and an unavailable GOUPTOOLCHAIN can still
+	// be unset.
+	e.fail("", env("GOUPTOOLCHAIN=bash"), args("version"), `invalid GOUPTOOLCHAIN "bash"`)
+	e.fail("", env("GOUPTOOLCHAIN=go1.27.0+auto"), args("version"), `invalid GOUPTOOLCHAIN "go1.27.0+auto"`)
+	e.ok("", nil, args("env -w GOUPTOOLCHAIN=go1.99.0"))
+	e.fail("", nil, args("version"), "toolchain not available")
+	e.ok("", nil, args("env -u GOUPTOOLCHAIN"))
+	if data, _ := os.ReadFile(goenv); strings.Contains(string(data), "GOUPTOOLCHAIN") {
+		t.Errorf("go env file: %q", data)
 	}
 	e.ok("", nil, args("version"), "fake go1.26.10")
-	if n := e.proxy.count(list); n != 2 {
-		t.Errorf("version list fetched %d times, want 2", n)
-	}
+}
 
-	// An expired choice is reused if refreshing fails.
-	e.proxy.setListFail(true)
-	if err := os.WriteFile(cache, []byte(old), 0o666); err != nil {
-		t.Fatal(err)
-	}
-	e.ok("", env("GODEBUG=toolchaintrace=1"), args("version"), "refreshing failed", "fake go1.26.9")
-
-	// Without any choice, failing to fetch the list is an error.
-	if err := os.Remove(cache); err != nil {
-		t.Fatal(err)
-	}
-	e.fail("", nil, args("version"), "choosing a default toolchain", "go env -w GOTOOLCHAIN=")
-
-	// In path mode, the default comes from the toolchains in PATH.
+func TestFloorPathMode(t *testing.T) {
+	e := newTestEnv(t)
+	e.write("old/go.mod", "module m\n\ngo 1.21\n")
+	// In path mode, the floor is still downloaded even if not in PATH (and an
+	// older toolchain in PATH is ignored). Any other toolchain still requires
+	// a match in PATH.
 	e.pathToolchain("go1.21.0")
-	e.pathToolchain("go1.27.3")
-	e.ok("", env("GOTOOLCHAIN=path"), args("version"), "path go1.21.0")
+	e.ok("old", env("GOTOOLCHAIN=path"), args("version"), "fake go1.26.10")
+	e.fail("old", env("GOTOOLCHAIN=go1.26.9+path"), args("version"), `cannot find "go1.26.9" in PATH`)
 }
 
 func TestErrors(t *testing.T) {
 	e := newTestEnv(t)
 	e.write("m/go.mod", "module m\n\ngo 1.21\n")
 	e.write("new/go.mod", "module m\n\ngo 1.99.0\n")
-	e.fail("m", env("GOTOOLCHAIN=local"), args("version"), "GOTOOLCHAIN=local is not supported")
 	e.fail("m", env("GOTOOLCHAIN=bash"), args("version"), `invalid GOTOOLCHAIN "bash"`)
 	e.fail("new", nil, args("version"), "download go1.99.0 for "+runtime.GOOS+"/"+runtime.GOARCH+": toolchain not available")
 	// In module mode, GO111MODULE=auto works.
-	e.ok("m", env("GO111MODULE=auto"), args("version"), "fake go1.21.0")
+	e.ok("m", env("GO111MODULE=auto"), args("version"), "fake go1.26.10")
 }
 
 func TestGOPATHMode(t *testing.T) {
 	e := newTestEnv(t)
 	e.write("m/go.mod", "module m\n\ngo 1.27.3\n")
 	e.ok("m", nil, args("version"), "fake go1.27.3 args=[version] target=[go1.27.3]")
-	// The toolchain is selected as in module mode, and runs without
-	// GOTOOLCHAIN_INTERNAL_SWITCH_VERSION, which it wouldn't clear.
+	// In GOPATH mode, always run the floor regardless of go.mod or GOTOOLCHAIN,
+	// and leave GOTOOLCHAIN_INTERNAL_SWITCH_VERSION unset so it doesn't leak.
 	e.ok("m", env("GO111MODULE=off"), args("list -e -f {{context.ReleaseTags}} -- unsafe"),
-		"fake go1.27.3 args=[list -e -f {{context.ReleaseTags}} -- unsafe] target=[]")
+		"fake go1.26.10 args=[list -e -f {{context.ReleaseTags}} -- unsafe] target=[]")
 	e.ok("", env("GO111MODULE=auto"), args("version"), "fake go1.26.10 args=[version] target=[]")
-	e.ok("", env("GO111MODULE=off", "GOTOOLCHAIN=go1.27.0"), args("version"), "fake go1.27.0 args=[version] target=[]")
+	e.ok("", env("GO111MODULE=off", "GOTOOLCHAIN=go1.27.0"), args("version"), "fake go1.26.10 args=[version] target=[]")
 	e.fail("m", env("GO111MODULE=off", "GOTOOLCHAIN_INTERNAL_SWITCH_COUNT=100"), args("version"), "too many toolchain switches")
 }
 
@@ -740,8 +736,10 @@ func TestEnvGOTOOLCHAIN(t *testing.T) {
 	}
 	e.ok("", nil, args("env GOTOOLCHAIN"), "auto")
 
-	// Other go env command lines run a toolchain.
+	// Other go env commands are forwarded to a toolchain (GOMOD and GOWORK
+	// always go to the floor, matching upstream cmd/go).
 	e.ok("", nil, args("env GOMOD"), "fake go1.26.10 args=[env GOMOD]")
+	e.ok("", env("GOTOOLCHAIN=go1.27.0"), args("env GOWORK"), "fake go1.26.10 args=[env GOWORK]")
 	e.ok("", nil, args("env -w GOTOOLCHAIN=auto GOPROXY=off"), "fake go1.26.10")
 }
 
@@ -767,7 +765,7 @@ func TestNetwork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const tv = "go1.27.3"
+	tv := gover.LocalToolchain()
 	for range 2 {
 		cmd := exec.Command(exe, "version")
 		cmd.Dir = root
@@ -777,7 +775,6 @@ func TestNetwork(t *testing.T) {
 			"PATH=" + filepath.Join(root, "bin"),
 			"GOPATH=" + filepath.Join(root, "gopath"),
 			"GOENV=off",
-			"GOTOOLCHAIN=" + tv,
 		}
 		if runtime.GOOS == "windows" {
 			// Networking needs SYSTEMROOT, and temporary files need TEMP.

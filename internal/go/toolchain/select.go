@@ -98,10 +98,7 @@ func Select() {
 	defer log.SetPrefix("")
 
 	if !moduleLoader.WillBeEnabled() {
-		// There is no local toolchain to run in GOPATH mode, so select one
-		// as in module mode, which then runs in GOPATH mode. Tools such as
-		// golang.org/x/tools/go/packages run go commands with GO111MODULE=off.
-		gopathMode = true
+		return
 	}
 
 	// As a special case, let "go env GOTOOLCHAIN" and "go env -w GOTOOLCHAIN=..."
@@ -115,6 +112,14 @@ func Select() {
 	// where -newflag is a flag known to Go 1.999 but not known to us.
 	if (len(os.Args) == 3 && os.Args[1] == "env" && os.Args[2] == "GOTOOLCHAIN") ||
 		(len(os.Args) == 4 && os.Args[1] == "env" && os.Args[2] == "-w" && strings.HasPrefix(os.Args[3], "GOTOOLCHAIN=")) {
+		return
+	}
+
+	// As a special case, let "go env GOMOD" and "go env GOWORK" be handled by
+	// the local toolchain. Users expect to be able to look up GOMOD and GOWORK
+	// since the go.mod and go.work file need to be determined to determine
+	// the minimum toolchain. See issue #61455.
+	if len(os.Args) == 3 && os.Args[1] == "env" && (os.Args[2] == "GOMOD" || os.Args[2] == "GOWORK") {
 		return
 	}
 
@@ -225,23 +230,6 @@ func Select() {
 				}
 			}
 		}
-		// There is no local toolchain to fall back to, so if GOTOOLCHAIN
-		// doesn't name a minimum toolchain, either the go.mod or go.work
-		// file selects one, or a default one runs. Before Go 1.21, go lines
-		// were language versions rather than toolchain requirements, and
-		// those toolchains can't switch toolchains themselves, so they don't
-		// run unless GOTOOLCHAIN names a version.
-		if minToolchain == gover.LocalToolchain() {
-			if gotoolchain != gover.LocalToolchain() && gover.Compare(minVers, "1.21") < 0 {
-				base.Fatalf("%s selects %s, which predates toolchain switching\n"+
-					"\tset a minimum toolchain with 'go env -w GOTOOLCHAIN=go1.N.P+auto',\n"+
-					"\tor run %s anyway with GOTOOLCHAIN=%s+auto",
-					base.ShortPath(file), gotoolchain, gotoolchain, gotoolchain)
-			}
-			if gotoolchain == gover.LocalToolchain() {
-				gotoolchain = defaultToolchain(moduleLoader.Fetcher(), &toolchainTraceBuffer)
-			}
-		}
 	}
 
 	// If we are invoked as a target toolchain, confirm that
@@ -250,7 +238,7 @@ func Select() {
 	// so that we have initialized gover.Startup for use in error messages.
 	if target := os.Getenv(targetEnv); target != "" && TestVersionSwitch != "loop" {
 		if gover.LocalToolchain() != target {
-			base.Fatalf("goup invoked to provide toolchain %v (%s is set)", target, targetEnv)
+			base.Fatalf("toolchain %v invoked to provide %v", gover.LocalToolchain(), target)
 		}
 		os.Unsetenv(targetEnv)
 
@@ -277,7 +265,11 @@ func Select() {
 	}
 
 	if gotoolchain == "local" || gotoolchain == gover.LocalToolchain() {
-		base.Fatalf("GOTOOLCHAIN=%s is not supported: there is no local toolchain", cfg.Getenv("GOTOOLCHAIN"))
+		// Let the current binary handle the command.
+		if toolchainTrace {
+			fmt.Fprintf(os.Stderr, "go: using local toolchain %s\n", gover.LocalToolchain())
+		}
+		return
 	}
 
 	// Minimal sanity check of GOTOOLCHAIN setting before search.
@@ -303,9 +295,6 @@ var counterSelectExec = counter.New("go/toolchain/select-exec")
 //	"loop" - like "mismatch" but forget the target check, causing a toolchain switching loop
 var TestVersionSwitch string
 
-// gopathMode reports whether the selected toolchain will run in GOPATH mode.
-var gopathMode bool
-
 // Exec invokes the specified Go toolchain or else prints an error and exits the process.
 // If $GOTOOLCHAIN is set to path or min+path, Exec only considers the PATH
 // as a source of Go toolchains. Otherwise Exec tries the PATH but then downloads
@@ -326,6 +315,12 @@ func Exec(s *modload.Loader, gotoolchain string) {
 
 	env := cfg.Getenv("GOTOOLCHAIN")
 	pathOnly := env == "path" || strings.HasSuffix(env, "+path")
+	if gotoolchain == gover.LocalToolchain() {
+		// Allow downloading the local toolchain even in path mode, since a
+		// standard Go installation already has its local toolchain available
+		// without looking it up in PATH.
+		pathOnly = false
+	}
 
 	// For testing, if TESTGO_VERSION is already in use
 	// (only happens in the cmd/go test binary)

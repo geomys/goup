@@ -22,11 +22,10 @@ func LocalToolchain() string {
 }
 
 func local() (goVers, toolVers string) {
+	toolVers = floor()
 	if TestVersion != "" {
-		return FromToolchain(TestVersion), TestVersion
+		toolVers = TestVersion
 	}
-	// goup has no local toolchain. The empty version compares lower
-	// than every valid version, so the local toolchain is never chosen to
-	// satisfy a requirement, and nothing is ever "already" running.
-	return "", ""
+	goVers = FromToolchain(toolVers)
+	return goVers, toolVers
 }

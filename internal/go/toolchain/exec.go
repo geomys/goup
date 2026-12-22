@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"geomys.org/goup/internal/go/base"
+	"geomys.org/goup/internal/go/gover"
 	"geomys.org/goup/internal/std/godebug"
 )
 
@@ -22,9 +23,11 @@ import (
 // The GOROOT directory is empty if we are invoking a command named
 // gotoolchain found in $PATH.
 func execGoToolchain(gotoolchain, dir, exe string) {
-	// In GOPATH mode, toolchains don't check or clear targetEnv, so it would
-	// leak into the programs they run.
-	if !gopathMode {
+	// Don't set targetEnv when invoking the local toolchain: goup is handing
+	// off to it, not switching away from it. On early returns from Select
+	// (such as GOPATH mode), the child toolchain never checks or unsets
+	// targetEnv, so setting it would leak into subprocesses it runs.
+	if gotoolchain != gover.LocalToolchain() {
 		os.Setenv(targetEnv, gotoolchain)
 	}
 	if dir == "" {

@@ -7,24 +7,33 @@ import (
 
 	"geomys.org/goup/internal/go/base"
 	"geomys.org/goup/internal/go/cfg"
+	"geomys.org/goup/internal/go/gover"
 )
 
-// RunGOTOOLCHAIN runs the go env command lines that only concern GOTOOLCHAIN,
-// without running a toolchain, so that a bad setting can always be fixed:
+// RunToolchainEnv handles single-variable "go env" commands for GOTOOLCHAIN
+// and GOUPTOOLCHAIN directly in goup, without invoking a toolchain:
 //
-//	go env GOTOOLCHAIN
-//	go env -w GOTOOLCHAIN=value
-//	go env -u GOTOOLCHAIN
+//	go env KEY
+//	go env -w KEY=value
+//	go env -u KEY
 //
-// It reports whether args, the command line arguments, are one of them.
-// The first two are the command lines that upstream runs with the local
-// toolchain, without toolchain selection.
-func RunGOTOOLCHAIN(args []string) bool {
+// It reports whether args matched one of these commands.
+//
+// Handling these before toolchain selection guarantees a broken setting can
+// always be inspected or fixed without first needing a working toolchain.
+// Upstream cmd/go similarly special-cases the first two forms for GOTOOLCHAIN;
+// goup also handles -u and GOUPTOOLCHAIN, which upstream toolchains don't know.
+func RunToolchainEnv(args []string) bool {
 	switch {
 	case len(args) == 2 && args[0] == "env" && args[1] == "GOTOOLCHAIN":
 		fmt.Println(cfg.Getenv("GOTOOLCHAIN"))
 
-	case len(args) == 3 && args[0] == "env" && args[1] == "-w" && strings.HasPrefix(args[2], "GOTOOLCHAIN="):
+	case len(args) == 2 && args[0] == "env" && args[1] == "GOUPTOOLCHAIN":
+		// Print the effective floor (DefaultFloor when GOUPTOOLCHAIN is unset).
+		fmt.Println(gover.LocalToolchain())
+
+	case len(args) == 3 && args[0] == "env" && args[1] == "-w" &&
+		(strings.HasPrefix(args[2], "GOTOOLCHAIN=") || strings.HasPrefix(args[2], "GOUPTOOLCHAIN=")):
 		// Like runEnvW.
 		key, val, _ := strings.Cut(args[2], "=")
 		if err := checkEnvWrite(key, val); err != nil {
@@ -35,7 +44,7 @@ func RunGOTOOLCHAIN(args []string) bool {
 		}
 		updateEnvFile(map[string]string{key: val}, nil)
 
-	case len(args) == 3 && args[0] == "env" && args[1] == "-u" && args[2] == "GOTOOLCHAIN":
+	case len(args) == 3 && args[0] == "env" && args[1] == "-u" && (args[2] == "GOTOOLCHAIN" || args[2] == "GOUPTOOLCHAIN"):
 		// Like runEnvU.
 		if err := checkEnvWrite(args[2], ""); err != nil {
 			base.Fatal(err)
