@@ -1,0 +1,3 @@
+# go.env is embedded in the binary, and a carriage return would become part of
+# the settings, so check it out with the same line endings on Windows, too.
+/internal/go/cfg/go.env text eol=lf
